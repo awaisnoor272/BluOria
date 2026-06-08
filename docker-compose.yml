@@ -1,0 +1,96 @@
+# BluOria Fashion Intelligence Platform — local stack.
+#   docker compose up -d --build
+# Services: Postgres(+pgvector), Redis, MinIO, Adminer, API.
+# OpenSearch is opt-in via the "search" profile (Phase 2):
+#   docker compose --profile search up -d
+name: bluoria
+
+services:
+  db:
+    build: ./db
+    image: bluoria-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-bluoria}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-bluoria}
+      POSTGRES_DB: ${POSTGRES_DB:-bluoria}
+    ports:
+      - "5432:5432"
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-bluoria} -d ${POSTGRES_DB:-bluoria}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # web console
+    volumes:
+      - minio_data:/data
+
+  # Creates the product-images bucket on startup, then exits.
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      - minio
+    entrypoint: >
+      /bin/sh -c "
+      until mc alias set local http://minio:9000 ${MINIO_ROOT_USER:-minioadmin} ${MINIO_ROOT_PASSWORD:-minioadmin}; do sleep 1; done;
+      mc mb -p local/product-images || true;
+      mc anonymous set download local/product-images || true;
+      echo 'bucket ready';
+      "
+
+  adminer:
+    image: adminer:latest
+    ports:
+      - "8181:8080"
+    depends_on:
+      - db
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-bluoria}:${POSTGRES_PASSWORD:-bluoria}@db:5432/${POSTGRES_DB:-bluoria}
+      REDIS_URL: redis://redis:6379/0
+      INGEST_CSV_PATH: /app/samples/products.csv
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  # ── Phase 2 (optional): high-scale full-text + k-NN search ──────────────────
+  opensearch:
+    image: opensearchproject/opensearch:2.17.1
+    profiles: ["search"]
+    environment:
+      - discovery.type=single-node
+      - DISABLE_SECURITY_PLUGIN=true
+      - OPENSEARCH_INITIAL_ADMIN_PASSWORD=BluOria!2026
+      - "OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m"
+    ports:
+      - "9200:9200"
+    volumes:
+      - opensearch_data:/usr/share/opensearch/data
+
+volumes:
+  db_data:
+  minio_data:
+  opensearch_data:
